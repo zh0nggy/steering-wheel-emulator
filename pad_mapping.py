@@ -29,6 +29,9 @@ XUSB = {
 assert set(XUSB) == set(protocol.BUTTONS)
 
 
+_VALID_MASK = sum(protocol.BUTTON_BIT.values())
+
+
 def held_buttons(mask):
     """Bitmask -> set of button names currently held."""
     return {name for name, bit in protocol.BUTTON_BIT.items() if mask & bit}
@@ -43,23 +46,39 @@ class ButtonState:
 
     def __init__(self, resolve):
         self.resolve = resolve  # button name -> vgamepad button value
+        self._buttons = tuple(
+            (protocol.BUTTON_BIT[name], name, resolve(name))
+            for name in sorted(protocol.BUTTONS)
+        )
+        self._mask = 0
         self.held = set()
+        self.held_names = ()
         self.presses = 0        # total presses, for the status line
 
     def update(self, pad, mask):
-        target = held_buttons(mask)
-        for name in target - self.held:
-            self.presses += 1
-            if pad is not None:
-                pad.press_button(button=self.resolve(name))
-        for name in self.held - target:
-            if pad is not None:
-                pad.release_button(button=self.resolve(name))
-        self.held = target
+        """Sync pad buttons to `mask`. Returns True if any button state changed."""
+        mask &= _VALID_MASK
+        if mask == self._mask:
+            return False
+        changed = mask ^ self._mask
+        pressed = changed & mask
+        released = changed & self._mask
+        for bit, name, button in self._buttons:
+            if pressed & bit:
+                self.presses += 1
+                self.held.add(name)
+                if pad is not None:
+                    pad.press_button(button=button)
+            elif released & bit:
+                self.held.discard(name)
+                if pad is not None:
+                    pad.release_button(button=button)
+        self._mask = mask
+        self.held_names = tuple(name for bit, name, _ in self._buttons if mask & bit)
+        return True
 
 
 def apply(pad, steer, right_trigger, left_trigger):
     pad.left_joystick_float(x_value_float=steer, y_value_float=0.0)
-    pad.right_joystick_float(x_value_float=0.0, y_value_float=0.0)
     pad.right_trigger_float(value_float=right_trigger)
     pad.left_trigger_float(value_float=left_trigger)

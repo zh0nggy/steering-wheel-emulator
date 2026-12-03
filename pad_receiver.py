@@ -12,6 +12,7 @@ start rewriting the filter on the Mac; most "it feels wrong" problems live here.
 """
 
 import argparse
+import select
 import socket
 import time
 
@@ -90,20 +91,26 @@ class Failsafe:
         self.last_packet_at = None
         self.tripped = False
 
-    def note_packet(self):
-        self.last_packet_at = time.monotonic()
+    def note_packet(self, now=None):
+        self.last_packet_at = time.monotonic() if now is None else now
         if self.tripped:
             print("  link restored")
             self.tripped = False
 
-    def is_stale(self):
+    def is_stale(self, now=None):
         if self.last_packet_at is None:
             return True
-        stale = (time.monotonic() - self.last_packet_at) > self.timeout
+        now = time.monotonic() if now is None else now
+        stale = (now - self.last_packet_at) > self.timeout
         if stale and not self.tripped:
             print("  !! no packets -- centring controls")
             self.tripped = True
         return stale
+
+    def deadline(self):
+        if self.last_packet_at is None or self.tripped:
+            return None
+        return self.last_packet_at + self.timeout
 
 
 def main():
@@ -148,6 +155,7 @@ def main():
     received = dropped = 0
     shifts = 0
     last_seq = -1
+    last_pad_state = None
     last_report = time.monotonic()
     rumble = RumbleRelay(pad)
     feedback_frame = sender_addr = None
@@ -165,20 +173,21 @@ def main():
             while True:
                 try:
                     data, addr = sock.recvfrom(protocol.PACKET_SIZE * 4)
-                except BlockingIOError:
+                except (BlockingIOError, ConnectionResetError):
                     break
                 frame = protocol.unpack(data)
                 if frame is not None:
                     newest = frame
                     sender_addr = addr
 
+            now = time.monotonic()
             if newest is not None:
                 feedback_frame = newest
                 received += 1
                 if last_seq >= 0 and newest["seq"] > last_seq + 1:
                     dropped += newest["seq"] - last_seq - 1
                 last_seq = newest["seq"]
-                failsafe.note_packet()
+                failsafe.note_packet(now)
 
                 target = -newest["steer"] if args.invert else newest["steer"]
                 target = shape(target, args.deadzone, args.gamma)
@@ -190,18 +199,20 @@ def main():
                 brake = newest["left_trigger"]
                 mask = newest["buttons"]
 
-            stale = failsafe.is_stale()
+            stale = failsafe.is_stale(now)
             if stale:
                 steer = throttle = brake = 0.0
                 mask = 0  # release everything if the link drops
-            buttons.update(pad, mask)
+            buttons_changed = buttons.update(pad, mask)
             shifts = buttons.presses
 
             if pad is not None:
-                pad_mapping.apply(pad, steer, throttle, brake)
-                pad.update()
+                pad_state = (steer, throttle, brake)
+                if buttons_changed or pad_state != last_pad_state:
+                    pad_mapping.apply(pad, steer, throttle, brake)
+                    pad.update()
+                    last_pad_state = pad_state
 
-            now = time.monotonic()
             if not stale:
                 rumble.tick(sock, sender_addr, feedback_frame, now)
             if now - last_report >= 1.0:
@@ -211,7 +222,13 @@ def main():
                 )
                 last_report = now
 
-            time.sleep(0.002)  # ~500 Hz output ceiling, well under the 20 ms budget
+            deadline = min(now + 0.05, last_report + 1.0)
+            fs_deadline = failsafe.deadline()
+            if fs_deadline is not None and fs_deadline + 0.001 < deadline:
+                deadline = fs_deadline + 0.001
+            wait = deadline - time.monotonic()
+            if wait > 0.0:
+                select.select([sock], [], [], wait)
     except KeyboardInterrupt:
         print("\nstopped")
     finally:

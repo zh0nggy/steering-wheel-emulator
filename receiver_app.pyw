@@ -18,6 +18,7 @@ Rename to .py if you want to see tracebacks while debugging.
 
 import json
 import os
+import select
 import socket
 import threading
 import time
@@ -126,6 +127,17 @@ class ReceiverEngine:
             if beacon is not None:
                 beacon.close()
 
+    @staticmethod
+    def _wait(sock, delay):
+        if isinstance(sock, socket.socket):
+            if delay > 0.0:
+                try:
+                    select.select([sock], [], [], delay)
+                except OSError:
+                    pass
+        else:
+            time.sleep(max(0.0, delay))
+
     def _loop(self, pad, sock, beacon, rumble):
         buttons = pad_mapping.ButtonState(resolve_button)
         failsafe = Failsafe(self.settings["timeout"])
@@ -134,6 +146,7 @@ class ReceiverEngine:
         mask = 0
         received = dropped = 0
         last_seq = None
+        last_pad_state = None
         feedback_frame = None
         next_ping = next_layout = next_tuning = 0.0
         next_sweep = 0.0
@@ -203,11 +216,24 @@ class ReceiverEngine:
                     self.phone_layout_snapshot = None
                     self.phone_tuning_request = None
                 self._sender_addr = sender
+                received += 1
+                feedback_frame = newest
+                if last_seq is not None:
+                    dropped += ((newest_seq - last_seq) & 0xFFFFFFFF) - 1
+                last_seq = newest_seq
+                failsafe.note_packet(now)
+                st["sender"] = sender[0]
+
+            stale = failsafe.is_stale(now)
+            layout = cfg.get("layout")
+            tuning_reply = cfg.get("tuning_reply")
+            request = self.phone_tuning_request
+            tuning_active = (tuning_reply is not None and request is not None
+                             and tuning_reply.session == request.session and layout is not None)
 
             # Our own ping to the Mac, ~10 per second, so this window can show
             # a ping too. Only while linked: there's nobody to ping otherwise.
-            if (self._sender_addr is not None and not failsafe.is_stale()
-                    and now >= next_ping):
+            if self._sender_addr is not None and not stale and now >= next_ping:
                 next_ping = now + 0.1
                 try:
                     sock.sendto(app_common.pack_ping(time.monotonic()), self._sender_addr)
@@ -216,9 +242,7 @@ class ReceiverEngine:
 
             # Current phones publish their own layout; send Windows edits only
             # against the matching revision. Older phones still get TWLAYO.
-            layout = cfg.get("layout")
-            if (layout is not None and self._sender_addr is not None
-                    and not failsafe.is_stale() and now >= next_layout):
+            if layout is not None and self._sender_addr is not None and not stale and now >= next_layout:
                 next_layout = now + 0.5
                 snapshot = self.phone_layout_snapshot
                 proposal = cfg.get("layout_proposal")
@@ -237,28 +261,13 @@ class ReceiverEngine:
                 except OSError:
                     pass
 
-            tuning_reply = cfg.get("tuning_reply")
-            request = self.phone_tuning_request
-            if (tuning_reply is not None and request is not None
-                    and tuning_reply.session == request.session and cfg.get("layout") is not None
-                    and self._sender_addr is not None and not failsafe.is_stale()
-                    and now >= next_tuning):
+            if tuning_active and self._sender_addr is not None and not stale and now >= next_tuning:
                 next_tuning = now + 0.1
                 try:
                     sock.sendto(android_tuning.pack_reply(tuning_reply), self._sender_addr)
                 except OSError:
                     pass
 
-            if newest is not None:
-                received += 1
-                feedback_frame = newest
-                if last_seq is not None:
-                    dropped += ((newest_seq - last_seq) & 0xFFFFFFFF) - 1
-                last_seq = newest_seq
-                failsafe.note_packet()
-                st["sender"] = sender[0]
-
-            stale = failsafe.is_stale()
             sweep_changed = sweep_started != previous_sweep
             if sweep_changed:
                 # Do not carry held controls or smoothing from the previous source.
@@ -295,13 +304,16 @@ class ReceiverEngine:
                     steer = throttle = brake = 0.0
                     mask = 0
                 last_seq = None  # allow a sender to restart after a disconnect
-            buttons.update(pad, mask)
+            buttons_changed = buttons.update(pad, mask)
 
             if pad is not None:
-                pad_mapping.apply(pad, steer, throttle, brake)
-                pad.update()
+                pad_state = (steer, throttle, brake)
+                if buttons_changed or pad_state != last_pad_state:
+                    pad_mapping.apply(pad, steer, throttle, brake)
+                    pad.update()
+                    last_pad_state = pad_state
 
-            if not stale and cfg.get("layout") is not None:
+            if not stale and layout is not None:
                 if sweep_started is not None or not cfg.get("game_rumble", True):
                     self.rumble_test_until = 0.0
                 rumble.tick(sock, self._sender_addr, feedback_frame, now,
@@ -312,8 +324,23 @@ class ReceiverEngine:
 
             st.update(steer=steer, throttle=throttle, brake=brake, frames=received,
                       dropped=dropped, presses=buttons.presses,
-                      held=tuple(sorted(buttons.held)), linked=not stale or sweep_started is not None)
-            time.sleep(0.001)  # ~1.5 ms in practice; frames wait at most that long
+                      held=buttons.held_names, linked=not stale or sweep_started is not None)
+
+            deadline = now + 0.02
+            if sweep_started is not None and next_sweep < deadline:
+                deadline = next_sweep
+            if not stale:
+                fs_deadline = failsafe.deadline()
+                if fs_deadline is not None and fs_deadline + 0.001 < deadline:
+                    deadline = fs_deadline + 0.001
+                if self._sender_addr is not None:
+                    if next_ping < deadline:
+                        deadline = next_ping
+                    if layout is not None and next_layout < deadline:
+                        deadline = next_layout
+                    if tuning_active and next_tuning < deadline:
+                        deadline = next_tuning
+            self._wait(sock, deadline - time.monotonic())
 
 
 class ReceiverApp:
