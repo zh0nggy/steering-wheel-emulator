@@ -37,8 +37,11 @@ class RumbleState {
     }
 
     fun motors(now: Double): RumbleMotors {
-        val frame = latest ?: return RumbleMotors()
-        if (remainingMillis(now) == 0L) return RumbleMotors()
-        return RumbleMotors(frame.largeMotor.coerceIn(0, 255), frame.smallMotor.coerceIn(0, 255))
+        val frame = latest ?: return RumbleMotors.SILENT
+        if (remainingMillis(now) == 0L) return RumbleMotors.SILENT
+        val large = frame.largeMotor.coerceIn(0, 255)
+        val small = frame.smallMotor.coerceIn(0, 255)
+        if (large == 0 && small == 0) return RumbleMotors.SILENT
+        return RumbleMotors(large, small)
     }
 }

@@ -6,6 +6,10 @@ import kotlin.math.sqrt
 
 data class RumbleMotors(val large: Int = 0, val small: Int = 0) {
     val silent get() = large == 0 && small == 0
+
+    companion object {
+        val SILENT = RumbleMotors(0, 0)
+    }
 }
 
 /** Mix both Xbox motor commands into a steady amplitude for the phone's actuator. */

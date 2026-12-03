@@ -4,6 +4,8 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * The sender_app.SenderEngine loop for the phone: tilt steering, plus whichever
@@ -108,10 +110,18 @@ class Sender(
             return
         }
 
+        val txBuf = ByteBuffer.allocate(Protocol.PACKET_SIZE).order(ByteOrder.BIG_ENDIAN)
+        val txPacket = DatagramPacket(txBuf.array(), Protocol.PACKET_SIZE, address, port)
+        // Big enough for a layout of every button (about 40 bytes each).
+        val rxBuf = ByteArray(4096)
+        val rxPacket = DatagramPacket(rxBuf, rxBuf.size)
+        val pongBuf = ByteArray(Protocol.ECHO_SIZE)
+        val pongPacket = DatagramPacket(pongBuf, pongBuf.size, address, port)
+
         fun send(steer: Double, rt: Double, lt: Double, mask: Int, seq: Int) {
-            val data = Protocol.pack(steer, rt, lt, seq, mask, monotonicSeconds())
+            Protocol.packInto(txBuf, steer, rt, lt, seq, mask, monotonicSeconds())
             try {
-                socket.send(DatagramPacket(data, data.size, address, port))
+                socket.send(txPacket)
             } catch (_: Exception) {
                 // Network blip; the receiver's failsafe covers the gap.
             }
@@ -119,14 +129,18 @@ class Sender(
 
         var seq = 0
         var lastSend = 0.0
-        var lastFrame: List<Long>? = null
+        var hasSent = false
+        var lastSteerQ = 0L
+        var lastRtQ = 0L
+        var lastLtQ = 0L
+        var lastMask = 0
         var sentLayout: ControlLayout.Snapshot? = null
-        var layoutBytes: ByteArray? = null
+        var layoutPacket: DatagramPacket? = null
+        var cachedTuningBytes: ByteArray? = null
+        var tuningPacket: DatagramPacket? = null
         var nextLayout = 0.0
         var nextTuning = 0.0
         var layoutSupported = false
-        // Big enough for a layout of every button (about 40 bytes each).
-        val buf = ByteArray(4096)
         // Same pedal feel as the Mac (key_input.Ramp): the touch buttons are on/off,
         // these ease the trigger values up and down.
         val rtRamp = Ramp(RISE_SECONDS, FALL_SECONDS)
@@ -147,36 +161,50 @@ class Sender(
                 val rt = if (neutral) 0.0 else rtRamp.update(rightTrigger, dt)
                 val lt = if (neutral) 0.0 else ltRamp.update(leftTrigger, dt)
                 val mask = if (neutral) 0 else buttons
-                val frame = listOf(Math.round(steer * 1e4), Math.round(rt * 1e3), Math.round(lt * 1e3), mask.toLong())
+                val steerQ = Math.round(steer * 1e4)
+                val rtQ = Math.round(rt * 1e3)
+                val ltQ = Math.round(lt * 1e3)
                 val since = now - lastSend
-                val pressChanged = lastFrame == null || lastFrame[3] != frame[3]
-                if (pressChanged || (frame != lastFrame && since >= 1.0 / MAX_RATE) || since >= KEEPALIVE) {
+                val pressChanged = !hasSent || lastMask != mask
+                val frameChanged = pressChanged || steerQ != lastSteerQ || rtQ != lastRtQ || ltQ != lastLtQ
+                if (pressChanged || (frameChanged && since >= 1.0 / MAX_RATE) || since >= KEEPALIVE) {
                     send(steer, rt, lt, mask, seq++)
                     lastSend = now
-                    lastFrame = frame
+                    hasSent = true
+                    lastSteerQ = steerQ
+                    lastRtQ = rtQ
+                    lastLtQ = ltQ
+                    lastMask = mask
                 }
                 val snapshot = layout
                 if (layoutSupported && snapshot != null && (sentLayout !== snapshot || now >= nextLayout)) {
                     if (sentLayout !== snapshot) {
-                        layoutBytes = ControlLayout.pack(ControlLayout.PHONE, snapshot)
+                        val bytes = ControlLayout.pack(ControlLayout.PHONE, snapshot)
+                        layoutPacket = DatagramPacket(bytes, bytes.size, address, port)
                         sentLayout = snapshot
                     }
-                    layoutBytes?.let {
+                    layoutPacket?.let {
                         try {
-                            socket.send(DatagramPacket(it, it.size, address, port))
+                            socket.send(it)
                         } catch (_: Exception) {}
                     }
                     nextLayout = now + 0.25
                 }
                 if (now >= nextTuning) {
-                    tuning.packet()?.let {
+                    tuning.packet()?.let { bytes ->
+                        val packet = if (bytes === cachedTuningBytes) {
+                            tuningPacket!!
+                        } else {
+                            cachedTuningBytes = bytes
+                            DatagramPacket(bytes, bytes.size, address, port).also { tuningPacket = it }
+                        }
                         try {
-                            socket.send(DatagramPacket(it, it.size, address, port))
+                            socket.send(packet)
                         } catch (_: Exception) {}
                     }
                     nextTuning = now + 0.1
                 }
-                if (readReplies(socket, buf)) layoutSupported = true
+                if (readReplies(socket, rxBuf, rxPacket, pongBuf, pongPacket)) layoutSupported = true
                 rumble.tick()
             }
 
@@ -192,15 +220,27 @@ class Sender(
         }
     }
 
+    private fun isLayoutCapability(buf: ByteArray, length: Int): Boolean {
+        if (length != LAYOUT_CAPABILITY.size) return false
+        for (i in LAYOUT_CAPABILITY.indices) if (buf[i] != LAYOUT_CAPABILITY[i]) return false
+        return true
+    }
+
     /**
      * Receive game rumble, bounce PINGs back and keep pending Windows layout edits.
      * Its echoes of our own timestamps are read and dropped:
      * the phone doesn't show a ping, but draining them keeps the buffer empty.
      */
-    private fun readReplies(socket: DatagramSocket, buf: ByteArray): Boolean {
+    private fun readReplies(
+        socket: DatagramSocket,
+        buf: ByteArray,
+        packet: DatagramPacket,
+        pongBuf: ByteArray,
+        pongPacket: DatagramPacket,
+    ): Boolean {
         var layoutSupported = false
         repeat(32) {
-            val packet = DatagramPacket(buf, buf.size)
+            packet.length = buf.size
             try {
                 socket.receive(packet)
             } catch (_: SocketTimeoutException) {
@@ -208,29 +248,30 @@ class Sender(
             } catch (_: Exception) {
                 return layoutSupported
             }
-            Protocol.unpackRumble(packet.data, packet.length)?.let {
+            val len = packet.length
+            Protocol.unpackRumble(buf, len)?.let {
                 rumble.receive(it)
                 return@repeat
             }
-            if (tuning.receive(packet.data, packet.length)) return@repeat
-            if (packet.length == LAYOUT_CAPABILITY.size &&
-                LAYOUT_CAPABILITY.indices.all { buf[it] == LAYOUT_CAPABILITY[it] }
-            ) {
+            if (tuning.receive(buf, len)) return@repeat
+            if (isLayoutCapability(buf, len)) {
                 layoutSupported = true
                 return@repeat
             }
-            if (packet.length > Protocol.ECHO_SIZE) {
-                val edit = ControlLayout.unpack(ControlLayout.WINDOWS, packet.data, packet.length)
+            if (len > Protocol.ECHO_SIZE) {
+                val edit = ControlLayout.unpack(ControlLayout.WINDOWS, buf, len)
                 val current = layout
                 if (edit != null && current != null && edit.session == current.session &&
                     edit.revision == current.revision
                 ) proposal = edit
                 return@repeat
             }
-            val pong = Protocol.pingToPong(packet.data, packet.length) ?: return@repeat
-            try {
-                socket.send(DatagramPacket(pong, pong.size, packet.socketAddress))
-            } catch (_: Exception) {}
+            if (Protocol.pingToPongInto(buf, len, pongBuf)) {
+                try {
+                    pongPacket.socketAddress = packet.socketAddress
+                    socket.send(pongPacket)
+                } catch (_: Exception) {}
+            }
         }
         return layoutSupported
     }

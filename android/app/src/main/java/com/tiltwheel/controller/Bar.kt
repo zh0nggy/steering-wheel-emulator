@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.view.View
+import kotlin.math.abs
 
 /**
  * Port of app_common.Bar: horizontal meter. centered = true draws -1..+1 from
@@ -12,8 +13,9 @@ import android.view.View
 class Bar(context: Context, private val color: Int, private val centered: Boolean) : View(context) {
     var value = 0.0
         set(v) {
-            if (v != field) {
-                field = v
+            val clamped = if (centered) Protocol.clamp(v, -1.0, 1.0) else Protocol.clamp(v, 0.0, 1.0)
+            if (abs(clamped - field) >= 1e-3 || (clamped == 0.0 && field != 0.0)) {
+                field = clamped
                 invalidate()
             }
         }

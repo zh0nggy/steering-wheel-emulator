@@ -45,8 +45,9 @@ class Discovery(context: Context) {
         }
         socket = sock
         val buf = ByteArray(256)
+        val packet = DatagramPacket(buf, buf.size)
         while (running) {
-            val packet = DatagramPacket(buf, buf.size)
+            packet.length = buf.size
             try {
                 sock.receive(packet)
             } catch (_: SocketTimeoutException) {
@@ -55,7 +56,7 @@ class Discovery(context: Context) {
                 break
             }
             val ip = packet.address.hostAddress ?: continue
-            val beacon = Protocol.parseBeacon(packet.data, packet.length, ip) ?: continue
+            val beacon = Protocol.parseBeacon(buf, packet.length, ip) ?: continue
             synchronized(found) { found[ip] = Pc(ip, beacon.port, beacon.name) to monotonicSeconds() }
         }
         sock.close()

@@ -5,8 +5,10 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import kotlin.math.atan2
-import kotlin.math.sqrt
 
 /**
  * Turns the phone into a wheel: hold it in landscape facing you and rotate it
@@ -28,8 +30,10 @@ class SteeringSensor(context: Context) : SensorEventListener {
         else -> "no motion sensor"
     }
 
+    private val stateLock = Any()
     private val filter = OneEuroFilter()
     private val acceleration = SteeringAcceleration(Sender.FULL_SCALE_DEGREES)
+    private var sensorThread: HandlerThread? = null
     private var unwrapped: Double? = null
     private var lastRaw = 0.0
     private var lastSampleAt: Double? = null
@@ -49,26 +53,41 @@ class SteeringSensor(context: Context) : SensorEventListener {
 
     fun start(): Boolean {
         val s = sensor ?: return false
+        if (sensorThread != null) return true
+        val thread = HandlerThread("steering-sensor", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+        sensorThread = thread
         // 5 ms = 200 Hz, the fastest Android allows without an extra permission.
-        manager.registerListener(this, s, 5_000)
+        manager.registerListener(this, s, 5_000, Handler(thread.looper))
         return true
     }
 
     fun stop() {
         manager.unregisterListener(this)
-        filter.reset()
-        unwrapped = null
-        lastSampleAt = null
-        angle = null
-        resetAcceleration()
+        sensorThread?.quitSafely()
+        sensorThread = null
+        synchronized(stateLock) {
+            filter.reset()
+            unwrapped = null
+            lastSampleAt = null
+            angle = null
+            resetAccelerationLocked()
+        }
     }
 
     fun calibrate() {
-        centre = angle
-        resetAcceleration()
+        synchronized(stateLock) {
+            centre = angle
+            resetAccelerationLocked()
+        }
     }
 
     fun resetAcceleration() {
+        synchronized(stateLock) {
+            resetAccelerationLocked()
+        }
+    }
+
+    private fun resetAccelerationLocked() {
         val a = angle
         val c = centre
         val offset = if (a != null && c != null) wrapDegrees(a - c) else 0.0
@@ -79,28 +98,32 @@ class SteeringSensor(context: Context) : SensorEventListener {
     fun offset() = steeringOffset
 
     override fun onSensorChanged(event: SensorEvent) {
-        val (x, y, z) = Triple(event.values[0].toDouble(), event.values[1].toDouble(),
-            event.values[2].toDouble())
+        val x = event.values[0].toDouble()
+        val y = event.values[1].toDouble()
+        val z = event.values[2].toDouble()
         // Screen nearly flat: gravity has no direction in the screen plane, so
         // the angle would be noise. Hold the last value instead.
-        val inPlane = sqrt(x * x + y * y)
-        if (inPlane < 0.25 * sqrt(x * x + y * y + z * z)) return
+        // Squared comparison of inPlane < 0.25 * total avoids two sqrt() calls.
+        val xy2 = x * x + y * y
+        if (xy2 < 0.0625 * (xy2 + z * z)) return
 
         // In landscape, "up" is roughly +x. Turning the phone clockwise moves
         // gravity toward +y, so negate to make right turns positive.
         val raw = -Math.toDegrees(atan2(x, y))
-        val prev = unwrapped
-        val cont = if (prev == null) raw else prev + wrapDegrees(raw - lastRaw)
-        unwrapped = cont
-        lastRaw = raw
-
         val now = event.timestamp / 1e9
-        val dt = lastSampleAt?.let { now - it } ?: 0.0
-        lastSampleAt = now
-        val filtered = filter.update(cont, dt)
-        angle = filtered
-        val c = centre ?: filtered.also { centre = it }
-        steeringOffset = acceleration.update(wrapDegrees(filtered - c), dt)
+        synchronized(stateLock) {
+            val prev = unwrapped
+            val cont = if (prev == null) raw else prev + wrapDegrees(raw - lastRaw)
+            unwrapped = cont
+            lastRaw = raw
+
+            val dt = lastSampleAt?.let { now - it } ?: 0.0
+            lastSampleAt = now
+            val filtered = filter.update(cont, dt)
+            angle = filtered
+            val c = centre ?: filtered.also { centre = it }
+            steeringOffset = acceleration.update(wrapDegrees(filtered - c), dt)
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}

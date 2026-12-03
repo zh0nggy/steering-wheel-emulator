@@ -28,10 +28,16 @@ open class ButtonLayer(
         set(value) {
             if (value == field) return
             field = value
+            boxBits = IntArray(value.size) { Protocol.bitOrZero(value[it].target) }
+            boxIsRt = BooleanArray(value.size) { value[it].target == "RT" }
+            boxIsLt = BooleanArray(value.size) { value[it].target == "LT" }
             release()
         }
 
-    private val held = HashSet<Int>()   // indexes into boxes
+    private var boxBits = IntArray(0)
+    private var boxIsRt = BooleanArray(0)
+    private var boxIsLt = BooleanArray(0)
+    private var heldMask = 0            // bit i set = boxes[i] is held (at most 17 targets)
     private val density = resources.displayMetrics.density
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -45,23 +51,43 @@ open class ButtonLayer(
     }
     private val rect = RectF()
 
-    protected fun rectOf(box: Protocol.Box) = RectF(
-        (box.x * width).toFloat(), (box.y * height).toFloat(),
-        ((box.x + box.w) * width).toFloat(), ((box.y + box.h) * height).toFloat())
+    protected fun fillRect(box: Protocol.Box, out: RectF): RectF {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        out.set(
+            (box.x * w).toFloat(), (box.y * h).toFloat(),
+            ((box.x + box.w) * w).toFloat(), ((box.y + box.h) * h).toFloat(),
+        )
+        return out
+    }
+
+    protected fun rectOf(box: Protocol.Box) = fillRect(box, RectF())
 
     /** Topmost box under (x, y): later boxes are drawn on top, as in the editor. */
-    protected fun hit(x: Float, y: Float): Int? =
-        boxes.indices.lastOrNull { rectOf(boxes[it]).contains(x, y) }
+    protected fun hit(x: Float, y: Float): Int? {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return null
+        for (i in boxes.lastIndex downTo 0) {
+            val box = boxes[i]
+            val left = (box.x * w).toFloat()
+            val top = (box.y * h).toFloat()
+            if (x >= left && x < ((box.x + box.w) * w).toFloat() &&
+                y >= top && y < ((box.y + box.h) * h).toFloat()
+            ) return i
+        }
+        return null
+    }
 
     fun release() {
-        held.clear()
+        heldMask = 0
         report()
         invalidate()
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val now = HashSet<Int>()
+        var nowMask = 0
         val lifting = when (event.actionMasked) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> -1                // all fingers
             MotionEvent.ACTION_POINTER_UP -> event.actionIndex                    // this finger
@@ -70,13 +96,13 @@ open class ButtonLayer(
         if (lifting != -1) {
             for (i in 0 until event.pointerCount) {
                 if (i == lifting) continue
-                hit(event.getX(i), event.getY(i))?.let { now.add(it) }
+                val idx = hit(event.getX(i), event.getY(i))
+                if (idx != null && idx < 32) nowMask = nowMask or (1 shl idx)
             }
         }
-        if (now != held) {
-            if ((now - held).isNotEmpty()) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            held.clear()
-            held.addAll(now)
+        if (nowMask != heldMask) {
+            if ((nowMask and heldMask.inv()) != 0) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            heldMask = nowMask
             report()
             invalidate()
         }
@@ -89,12 +115,13 @@ open class ButtonLayer(
         var mask = 0
         var rt = 0.0
         var lt = 0.0
-        for (i in held) {
-            when (val target = boxes[i].target) {
-                "RT" -> rt = 1.0
-                "LT" -> lt = 1.0
-                else -> if (target in Protocol.BUTTONS) mask = mask or Protocol.bit(target)
-            }
+        var bits = heldMask
+        while (bits != 0) {
+            val i = Integer.numberOfTrailingZeros(bits)
+            bits = bits and (bits - 1)
+            if (boxIsRt[i]) rt = 1.0
+            else if (boxIsLt[i]) lt = 1.0
+            else mask = mask or boxBits[i]
         }
         onChange(mask, rt, lt)
     }
@@ -102,9 +129,9 @@ open class ButtonLayer(
     override fun onDraw(canvas: Canvas) {
         val radius = 8 * density
         for ((i, box) in boxes.withIndex()) {
-            rect.set(rectOf(box))
+            fillRect(box, rect)
             val base = FACE_COLORS[box.target] ?: Theme.BOX
-            val pressed = i in held
+            val pressed = i < 32 && (heldMask and (1 shl i)) != 0
             fill.color = if (pressed) base else Color.argb(150, Color.red(base), Color.green(base), Color.blue(base))
             canvas.drawRoundRect(rect, radius, radius, fill)
             line.color = if (pressed) Color.WHITE else Theme.BOX_LINE

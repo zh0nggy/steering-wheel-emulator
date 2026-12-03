@@ -58,7 +58,9 @@ class TuningTest {
         reply(sync, current, 0, 3, changed)
         reply(sync, current, 0, 2, tuning) // reordered PC snapshot
         assertEquals(changed, sync.state().tuning)
-        assertArrayEquals(TuningProtocol.request(current, 0, changed), sync.packet())
+        val cachedFirst = sync.packet()
+        assertArrayEquals(TuningProtocol.request(current, 0, changed), cachedFirst)
+        assertSame(cachedFirst, sync.packet())
     }
 
     @Test fun offlineEditsWaitForAcknowledgementAndRetryUntilAccepted() {

@@ -30,6 +30,7 @@ class GameRumble internal constructor(
     private var boost = RumbleStrength.DEFAULT_BOOST
     private var cancelTimeout: (() -> Unit)? = null
     private var timeoutGeneration = 0L
+    @Volatile private var needsTick = false
 
     @Synchronized fun setEnabled(value: Boolean) {
         if (enabled == value) return
@@ -62,17 +63,26 @@ class GameRumble internal constructor(
         if (state.motors(now).silent) {
             cancel() // Game stops bypass filtering, even if tick() is delayed.
         } else {
+            needsTick = true
             // Delayed feedback keeps the expiry from its echoed phone timestamp.
             armTimeout(state.remainingMillis(now))
         }
     }
 
-    @Synchronized fun tick() {
-        if (closed) return
+    fun tick() {
+        if (!needsTick) return
+        tickLocked()
+    }
+
+    @Synchronized private fun tickLocked() {
+        if (closed) {
+            needsTick = false
+            return
+        }
         val now = clock()
         // The connected sender still ticks while editing; let a local test finish.
         if (!active && enabled && isSupported && now < previewUntil) return
-        val motors = if (enabled && active) state.motors(now) else RumbleMotors()
+        val motors = if (enabled && active) state.motors(now) else RumbleMotors.SILENT
         if (motors.silent || !isSupported) {
             cancel()
             return
@@ -92,6 +102,7 @@ class GameRumble internal constructor(
             output.preview(amplitude)
             playing = true
             previewUntil = clock() + 1.0
+            needsTick = true
             armTimeout(1000)
         }
     }
@@ -116,6 +127,7 @@ class GameRumble internal constructor(
         if (playing) output.cancel()
         playing = false
         previewUntil = Double.NEGATIVE_INFINITY
+        needsTick = false
         playback.reset()
     }
 

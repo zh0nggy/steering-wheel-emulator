@@ -1,8 +1,12 @@
 package com.tiltwheel.controller
 
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -20,7 +24,14 @@ class ProtocolTest {
         val buttons = Protocol.bit("A") or Protocol.bit("RB") or Protocol.bit("DPAD_RIGHT")
         val bytes = Protocol.pack(-0.5, 0.75, 0.25, 123456, buttons, 1234.5)
         assertEquals(Protocol.PACKET_SIZE, bytes.size)
-        assertArrayEquals(hex("0340934a0000000000bf0000003f4000003e8000000001e2404021"), bytes)
+        val expected = hex("0340934a0000000000bf0000003f4000003e8000000001e2404021")
+        assertArrayEquals(expected, bytes)
+
+        val reusable = ByteBuffer.allocate(Protocol.PACKET_SIZE).order(ByteOrder.BIG_ENDIAN)
+        Protocol.packInto(reusable, -0.5, 0.75, 0.25, 123456, buttons, 1234.5)
+        assertArrayEquals(expected, reusable.array())
+        assertEquals(Protocol.bit("A"), Protocol.bitOrZero("A"))
+        assertEquals(0, Protocol.bitOrZero("RT"))
     }
 
     @Test
@@ -38,6 +49,11 @@ class ProtocolTest {
         val pong = Protocol.pingToPong(ping, 14)!!
         assertEquals("TWPONG", String(pong, 0, 6, Charsets.US_ASCII))
         assertArrayEquals(ping.copyOfRange(6, 14), pong.copyOfRange(6, 14))
+
+        val pongBuf = ByteArray(Protocol.ECHO_SIZE)
+        assertTrue(Protocol.pingToPongInto(ping, 14, pongBuf))
+        assertArrayEquals(pong, pongBuf)
+        assertFalse(Protocol.pingToPongInto(hex("54574543484f40934a0000000000"), 14, pongBuf))
     }
 
     @Test

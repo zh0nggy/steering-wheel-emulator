@@ -25,14 +25,36 @@ object Protocol {
         "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT",
     )
 
-    fun bit(name: String): Int {
-        val index = BUTTONS.indexOf(name)
-        require(index >= 0) { "unknown button $name" }
-        return 1 shl index
-    }
+    private val BUTTON_BITS: Map<String, Int> =
+        BUTTONS.withIndex().associate { (i, name) -> name to (1 shl i) }
+
+    fun bit(name: String): Int =
+        BUTTON_BITS[name] ?: throw IllegalArgumentException("unknown button $name")
+
+    fun bitOrZero(name: String): Int = BUTTON_BITS[name] ?: 0
 
     fun clamp(value: Double, low: Double, high: Double) =
         if (value < low) low else if (value > high) high else value
+
+    /** Serialises one control frame into a caller-owned BIG_ENDIAN ByteBuffer of PACKET_SIZE. */
+    fun packInto(
+        buf: ByteBuffer,
+        steer: Double,
+        rightTrigger: Double,
+        leftTrigger: Double,
+        seq: Int,
+        buttons: Int,
+        timestamp: Double,
+    ) {
+        buf.clear()
+        buf.put(WIRE_VERSION.toByte())
+        buf.putDouble(timestamp)
+        buf.putFloat(clamp(steer, -1.0, 1.0).toFloat())
+        buf.putFloat(clamp(rightTrigger, 0.0, 1.0).toFloat())
+        buf.putFloat(clamp(leftTrigger, 0.0, 1.0).toFloat())
+        buf.putInt(seq) // unsigned on the wire; Int wraps the same way as `seq & 0xFFFFFFFF`
+        buf.putShort((buttons and 0xFFFF).toShort())
+    }
 
     /** One control frame, ready to send. `timestamp` is seconds on our own monotonic clock. */
     fun pack(
@@ -44,13 +66,7 @@ object Protocol {
         timestamp: Double,
     ): ByteArray {
         val buf = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.BIG_ENDIAN)
-        buf.put(WIRE_VERSION.toByte())
-        buf.putDouble(timestamp)
-        buf.putFloat(clamp(steer, -1.0, 1.0).toFloat())
-        buf.putFloat(clamp(rightTrigger, 0.0, 1.0).toFloat())
-        buf.putFloat(clamp(leftTrigger, 0.0, 1.0).toFloat())
-        buf.putInt(seq) // unsigned on the wire; Int wraps the same way as `seq & 0xFFFFFFFF`
-        buf.putShort((buttons and 0xFFFF).toShort())
+        packInto(buf, steer, rightTrigger, leftTrigger, seq, buttons, timestamp)
         return buf.array()
     }
 
@@ -101,12 +117,15 @@ object Protocol {
         if ((length != RUMBLE_SIZE && length != RUMBLE_TUNING_SIZE) || length > data.size) return null
         val tuned = length == RUMBLE_TUNING_SIZE
         val magic = if (tuned) RUMBLE_TUNING_MAGIC else RUMBLE_MAGIC
-        if (magic.indices.any { data[it] != magic[it] }) return null
+        for (i in magic.indices) if (data[i] != magic[i]) return null
         val buf = ByteBuffer.wrap(data, 6, length - 6).order(ByteOrder.BIG_ENDIAN)
-        val frame = Rumble(buf.int, buf.double, buf.get().toInt() and 0xFF, buf.get().toInt() and 0xFF)
+        val seq = buf.int
+        val timestamp = buf.double
+        val largeMotor = buf.get().toInt() and 0xFF
+        val smallMotor = buf.get().toInt() and 0xFF
         val boost = if (tuned) buf.get().toInt() and 0xFF else RumbleStrength.DEFAULT_BOOST
         if (boost !in RumbleStrength.MIN_BOOST..RumbleStrength.MAX_BOOST) return null
-        return frame.copy(boost = boost)
+        return Rumble(seq, timestamp, largeMotor, smallMotor, boost)
     }
 
     // --- app_common.py: phone layout, "TWLAYO" + JSON [[target, x, y, w, h], ...] ---
@@ -115,6 +134,7 @@ object Protocol {
     data class Box(val target: String, val x: Double, val y: Double, val w: Double, val h: Double)
 
     private val LAYOUT_MAGIC = "TWLAYO".toByteArray(Charsets.US_ASCII)
+    private val LAYOUT_ROW = Regex("""\[\s*"([A-Z_]+)"\s*,([^\[\]]*)\]""")
 
     /**
      * The receiver's layout, or null if this isn't a layout packet. Unknown
@@ -130,8 +150,7 @@ object Protocol {
         // names have no quotes or brackets), so a regex does; it also keeps the
         // parser testable off-device, where org.json isn't available.
         val boxes = ArrayList<Box>()
-        val row = Regex("""\[\s*"([A-Z_]+)"\s*,([^\[\]]*)\]""")
-        for (match in row.findAll(json.substring(1, json.length - 1))) {
+        for (match in LAYOUT_ROW.findAll(json.substring(1, json.length - 1))) {
             val nums = match.groupValues[2].split(",").map { it.trim().toDoubleOrNull() }
             if (nums.size != 4 || nums.any { it == null || it.isNaN() }) continue
             val (x, y, w, h) = nums.map { it!! }
@@ -139,6 +158,14 @@ object Protocol {
                 clamp(w, 0.01, 1.0), clamp(h, 0.01, 1.0)))
         }
         return boxes
+    }
+
+    /** Writes a matching PONG into `out` (size >= ECHO_SIZE) if `data` is a PING. */
+    fun pingToPongInto(data: ByteArray, length: Int, out: ByteArray): Boolean {
+        if (!hasMagic(data, length, PING_MAGIC)) return false
+        PONG_MAGIC.copyInto(out)
+        data.copyInto(out, destinationOffset = 6, startIndex = 6, endIndex = ECHO_SIZE)
+        return true
     }
 
     /** If this is the receiver's PING, the PONG bytes to send back; else null. */

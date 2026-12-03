@@ -46,17 +46,17 @@ data class Tuning(
 
 /** Binary twin of android_tuning.py; tuning never changes the driving-frame format. */
 object TuningProtocol {
-    private const val HELLO = "TWTHI1"
-    private const val PHONE = "TWTPH1"
-    private const val WINDOWS = "TWTPC1"
+    private val HELLO = "TWTHI1".toByteArray(Charsets.US_ASCII)
+    private val PHONE = "TWTPH1".toByteArray(Charsets.US_ASCII)
+    private val WINDOWS = "TWTPC1".toByteArray(Charsets.US_ASCII)
     private const val HEADER_SIZE = 6 + 16
     const val REPLY_SIZE = HEADER_SIZE + 8 + 8 + 7
 
     data class Reply(val session: UUID, val acknowledged: Long, val revision: Long, val tuning: Tuning)
 
-    private fun header(magic: String, session: UUID, size: Int): ByteBuffer =
+    private fun header(magic: ByteArray, session: UUID, size: Int): ByteBuffer =
         ByteBuffer.allocate(size).apply {
-            put(magic.toByteArray(Charsets.US_ASCII))
+            put(magic)
             putLong(session.mostSignificantBits).putLong(session.leastSignificantBits)
         }
 
@@ -70,9 +70,8 @@ object TuningProtocol {
     }
 
     fun reply(data: ByteArray, length: Int): Reply? {
-        if (length != REPLY_SIZE || length > data.size ||
-            String(data, 0, 6, Charsets.US_ASCII) != WINDOWS
-        ) return null
+        if (length != REPLY_SIZE || length > data.size) return null
+        for (i in WINDOWS.indices) if (data[i] != WINDOWS[i]) return null
         val buf = ByteBuffer.wrap(data, 6, length - 6)
         val session = UUID(buf.long, buf.long)
         val acknowledged = buf.long
@@ -90,6 +89,7 @@ class TuningSync(initial: Tuning = Tuning(), pending: Boolean = false) {
     private var revision = 0L
     private var receivedRevision = -1L
     private var supported = false
+    private var cachedPacket: ByteArray? = null
 
     @Synchronized fun state(): State = state
 
@@ -98,6 +98,7 @@ class TuningSync(initial: Tuning = Tuning(), pending: Boolean = false) {
         if (tuning == state.tuning) return
         state = State(tuning, true)
         revision++
+        cachedPacket = null
     }
 
     @Synchronized fun connect() {
@@ -105,23 +106,33 @@ class TuningSync(initial: Tuning = Tuning(), pending: Boolean = false) {
         revision = if (state.pending) 1 else 0
         receivedRevision = -1
         supported = false
+        cachedPacket = null
     }
 
-    @Synchronized fun disconnect() { session = null }
+    @Synchronized fun disconnect() {
+        session = null
+        cachedPacket = null
+    }
 
     @Synchronized fun packet(): ByteArray? {
         val current = session ?: return null
-        return if (supported) TuningProtocol.request(current, revision, state.tuning)
+        return cachedPacket ?: (
+            if (supported) TuningProtocol.request(current, revision, state.tuning)
             else TuningProtocol.hello(current)
+        ).also { cachedPacket = it }
     }
 
     @Synchronized fun receive(data: ByteArray, length: Int): Boolean {
         val reply = TuningProtocol.reply(data, length) ?: return false
         if (reply.session != session) return true
-        supported = true
+        if (!supported) {
+            supported = true
+            cachedPacket = null
+        }
         if (reply.acknowledged == revision && reply.revision > receivedRevision) {
             receivedRevision = reply.revision
             state = State(reply.tuning, false)
+            cachedPacket = null
         }
         return true
     }
