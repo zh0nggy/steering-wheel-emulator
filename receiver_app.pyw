@@ -71,6 +71,8 @@ class ReceiverEngine:
     thread.
     """
 
+    ECHO_INTERVAL = 0.05  # 20 Hz echo probe for Mac RTT display
+
     def __init__(self, port, pad, settings):
         self.port = port
         # The virtual pad belongs to the app, not the engine: Stop / Start must
@@ -148,13 +150,17 @@ class ReceiverEngine:
         last_seq = None
         last_pad_state = None
         feedback_frame = None
-        next_ping = next_layout = next_tuning = 0.0
+        next_echo = next_ping = next_layout = next_tuning = 0.0
+        cached_layout = cached_layout_bytes = None
+        cached_proposal = cached_proposal_bytes = None
+        cached_tuning = cached_tuning_bytes = None
         next_sweep = 0.0
         previous_sweep = None
         st = self.status
 
         while not self._stop.is_set():
             cfg = self.settings
+            layout = cfg.get("layout")
             now = time.monotonic()
             sweep_started = self.sweep_started
             beacon.tick()
@@ -175,14 +181,14 @@ class ReceiverEngine:
                     raise
                 tuning_request = android_tuning.unpack_request(data)
                 if tuning_request is not None:
-                    if cfg.get("layout") is not None and addr == self._sender_addr == sender:
+                    if layout is not None and addr == self._sender_addr == sender:
                         previous = self.phone_tuning_request
                         if (previous is None or tuning_request.session != previous.session or
                                 tuning_request.revision > previous.revision):
                             self.phone_tuning_request = tuning_request
                     continue
                 if data.startswith(app_common.PHONE_LAYOUT_MAGIC):
-                    if cfg["layout"] is not None and addr == self._sender_addr == sender:
+                    if layout is not None and addr == self._sender_addr == sender:
                         snapshot = app_common.unpack_phone_layout(data, phone_layout.TARGET_NAMES)
                         previous = self.phone_layout_snapshot
                         if snapshot is not None and (previous is None or
@@ -196,13 +202,6 @@ class ReceiverEngine:
                     continue
                 frame = protocol.unpack(data)
                 if frame is not None:
-                    # Echo the sender's own timestamp so it can measure the
-                    # round trip. Done per frame, before any processing, so
-                    # the number reflects the network rather than this loop.
-                    try:
-                        sock.sendto(app_common.pack_echo(frame["timestamp"]), addr)
-                    except OSError:
-                        pass
                     seq = frame["seq"]
                     if addr != sender:
                         last_seq = None  # each sender socket has its own sequence
@@ -215,7 +214,16 @@ class ReceiverEngine:
                 if sender != self._sender_addr:
                     self.phone_layout_snapshot = None
                     self.phone_tuning_request = None
+                    next_echo = 0.0
                 self._sender_addr = sender
+                # Echo the newest valid timestamp for Mac's ping display (~20 Hz).
+                # Android doesn't display ping, so skipping echoes saves WiFi airtime.
+                if layout is None and now >= next_echo:
+                    next_echo = now + self.ECHO_INTERVAL
+                    try:
+                        sock.sendto(app_common.pack_echo(newest["timestamp"]), sender)
+                    except OSError:
+                        pass
                 received += 1
                 feedback_frame = newest
                 if last_seq is not None:
@@ -225,7 +233,6 @@ class ReceiverEngine:
                 st["sender"] = sender[0]
 
             stale = failsafe.is_stale(now)
-            layout = cfg.get("layout")
             tuning_reply = cfg.get("tuning_reply")
             request = self.phone_tuning_request
             tuning_active = (tuning_reply is not None and request is not None
@@ -248,9 +255,17 @@ class ReceiverEngine:
                 proposal = cfg.get("layout_proposal")
                 reply = None
                 if snapshot is None:
-                    reply = app_common.pack_layout(layout)
+                    if layout is not cached_layout:
+                        if layout != cached_layout:
+                            cached_layout_bytes = app_common.pack_layout(layout)
+                        cached_layout = layout
+                    reply = cached_layout_bytes
                 elif proposal is not None and proposal[:2] == snapshot[:2]:
-                    reply = app_common.pack_windows_layout(proposal)
+                    if proposal is not cached_proposal:
+                        if proposal != cached_proposal:
+                            cached_proposal_bytes = app_common.pack_windows_layout(proposal)
+                        cached_proposal = proposal
+                    reply = cached_proposal_bytes
                 try:
                     # A legacy receiver's buffer fits driving frames only.
                     # Advertise support before a new phone sends a snapshot.
@@ -263,8 +278,12 @@ class ReceiverEngine:
 
             if tuning_active and self._sender_addr is not None and not stale and now >= next_tuning:
                 next_tuning = now + 0.1
+                if tuning_reply is not cached_tuning:
+                    if tuning_reply != cached_tuning:
+                        cached_tuning_bytes = android_tuning.pack_reply(tuning_reply)
+                    cached_tuning = tuning_reply
                 try:
-                    sock.sendto(android_tuning.pack_reply(tuning_reply), self._sender_addr)
+                    sock.sendto(cached_tuning_bytes, self._sender_addr)
                 except OSError:
                     pass
 

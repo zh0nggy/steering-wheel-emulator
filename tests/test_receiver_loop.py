@@ -2,6 +2,8 @@ import socket
 import unittest
 from unittest.mock import Mock, patch
 
+import android_tuning
+import app_common
 import pad_mapping
 import protocol
 from test_rumble import load_receiver
@@ -138,6 +140,135 @@ class ReceiverLoopOptimizationTests(unittest.TestCase):
             module.ReceiverEngine._wait(mock_sock, 0.01)
             mock_select.assert_not_called()
             mock_sleep.assert_called_once_with(0.01)
+
+    def test_echoes_skipped_for_android_and_throttled_for_mac_after_sequence_check(self):
+        module = load_receiver()
+        peer = ("192.168.1.42", 12000)
+
+        # Android mode (layout != None): zero TWECHO packets.
+        android_settings = dict(module.TUNING_DEFAULTS, range=None, deadzone=0.0, gamma=1.0,
+                                smooth=0.0, layout=[], timeout=0.25)
+        engine = module.ReceiverEngine(0, None, android_settings)
+        sock = Mock()
+        now = 10.0
+        phase = 0
+        packets = [(protocol.pack(0.1, seq=0, timestamp=now), peer)]
+
+        def receive(_size):
+            if not packets:
+                raise BlockingIOError
+            return packets.pop(0)
+
+        def advance(_delay):
+            nonlocal phase, now
+            phase += 1
+            if phase < 5:
+                now += 0.06
+                packets.append((protocol.pack(0.1 * phase, seq=phase, timestamp=now), peer))
+            else:
+                engine._stop.set()
+
+        sock.recvfrom.side_effect = receive
+        with patch.object(module.time, "monotonic", side_effect=lambda: now), \
+                patch.object(module.time, "sleep", side_effect=advance):
+            engine._loop(None, sock, Mock(), Mock())
+        echoes = [app_common.unpack_echo(c.args[0]) for c in sock.sendto.call_args_list
+                  if app_common.unpack_echo(c.args[0]) is not None]
+        self.assertEqual([], echoes)
+
+        # Mac mode (layout is None): throttled to ECHO_INTERVAL, ignores stale/out-of-order.
+        mac_settings = dict(android_settings, layout=None)
+        engine = module.ReceiverEngine(0, None, mac_settings)
+        sock = Mock()
+        now = 10.0
+        phase = 0
+        packets = [
+            (protocol.pack(0.1, seq=1, timestamp=10.0), peer),
+            (protocol.pack(0.2, seq=2, timestamp=10.002), peer),  # newest in same drain
+        ]
+
+        def mac_advance(_delay):
+            nonlocal phase, now
+            phase += 1
+            if phase == 1:
+                now = 10.02  # within 0.05s echo interval -> throttled
+                packets.append((protocol.pack(0.3, seq=3, timestamp=10.02), peer))
+            elif phase == 2:
+                now = 10.06  # past echo interval, but stale seq=2 -> must NOT echo
+                packets.append((protocol.pack(0.2, seq=2, timestamp=10.06), peer))
+            elif phase == 3:
+                now = 10.07  # valid seq=4 -> echoes
+                packets.append((protocol.pack(0.4, seq=4, timestamp=10.07), peer))
+            else:
+                engine._stop.set()
+
+        sock.recvfrom.side_effect = receive
+        with patch.object(module.time, "monotonic", side_effect=lambda: now), \
+                patch.object(module.time, "sleep", side_effect=mac_advance):
+            engine._loop(None, sock, Mock(), Mock())
+        echoes = [app_common.unpack_echo(c.args[0]) for c in sock.sendto.call_args_list
+                  if app_common.unpack_echo(c.args[0]) is not None]
+        self.assertEqual([10.002, 10.07], echoes)
+
+    def test_layout_and_tuning_packets_are_cached_until_changed(self):
+        module = load_receiver()
+        peer = ("192.168.1.42", 12000)
+        session = bytes.fromhex("0123456789abcdef0123456789abcdef")
+        layout_a = [{"target": "A", "x": 0.1, "y": 0.2, "w": 0.14, "h": 0.18}]
+        layout_b = [{"target": "B", "x": 0.2, "y": 0.3, "w": 0.14, "h": 0.18}]
+        reply_1 = android_tuning.Reply(session, 0, 1, dict(android_tuning.DEFAULTS))
+        reply_1_copy = android_tuning.Reply(session, 0, 1, dict(android_tuning.DEFAULTS))
+        reply_2 = android_tuning.Reply(session, 0, 2, dict(android_tuning.DEFAULTS, range=60.0))
+
+        settings = dict(module.TUNING_DEFAULTS, range=None, deadzone=0.0, gamma=1.0,
+                        smooth=0.0, layout=layout_a, layout_proposal=None,
+                        tuning_reply=reply_1, timeout=5.0)
+        engine = module.ReceiverEngine(0, None, settings)
+        engine._sender_addr = peer
+        engine.phone_tuning_request = android_tuning.Request(session)
+        sock = Mock()
+        now = 10.0
+        phase = 0
+        packets = [(protocol.pack(0.0, seq=0, timestamp=now), peer)]
+
+        def receive(_size):
+            if not packets:
+                raise BlockingIOError
+            return packets.pop(0)
+
+        def advance(_delay):
+            nonlocal phase, now
+            phase += 1
+            now += 0.6  # triggers both layout (0.5s) and tuning (0.1s) timers each step
+            if phase == 1:
+                # Same layout reference + equal-valued Reply object -> cache hit for both.
+                engine.settings = dict(engine.settings, tuning_reply=reply_1_copy)
+            elif phase == 2:
+                # Both change -> re-serialize once each.
+                engine.settings = dict(engine.settings, layout=layout_b, tuning_reply=reply_2)
+            else:
+                engine._stop.set()
+
+        sock.recvfrom.side_effect = receive
+        with patch.object(module.time, "monotonic", side_effect=lambda: now), \
+                patch.object(module.time, "sleep", side_effect=advance), \
+                patch.object(module.app_common, "pack_layout", wraps=app_common.pack_layout) as pack_layout, \
+                patch.object(module.android_tuning, "pack_reply", wraps=android_tuning.pack_reply) as pack_reply:
+            engine._loop(None, sock, Mock(), Mock())
+
+        # 3 sends each, but only 2 serializations each (initial + after change).
+        self.assertEqual(2, pack_layout.call_count)
+        self.assertEqual(2, pack_reply.call_count)
+        sent_layouts = [c.args[0] for c in sock.sendto.call_args_list
+                        if c.args[0].startswith(app_common.LAYOUT_MAGIC)]
+        sent_tunings = [c.args[0] for c in sock.sendto.call_args_list
+                        if c.args[0].startswith(android_tuning.WINDOWS_MAGIC)]
+        self.assertEqual(3, len(sent_layouts))
+        self.assertEqual(3, len(sent_tunings))
+        self.assertEqual(sent_layouts[0], sent_layouts[1])
+        self.assertNotEqual(sent_layouts[1], sent_layouts[2])
+        self.assertEqual(sent_tunings[0], sent_tunings[1])
+        self.assertNotEqual(sent_tunings[1], sent_tunings[2])
 
 
 if __name__ == "__main__":
