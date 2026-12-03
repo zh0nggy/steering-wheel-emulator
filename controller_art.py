@@ -1,5 +1,6 @@
 """Shared Mac/Windows controller artwork, with optional smooth rendering."""
 
+from collections import OrderedDict
 from functools import lru_cache
 
 from app_common import is_dark
@@ -25,6 +26,7 @@ def configure_controller_canvas(canvas):
             "used to start the sender: python3 -m pip install Pillow")
 
 
+@lru_cache(maxsize=32)
 def _cubic_polyline(points):
     """Sample a Tk raw spline: one starting point, then three per segment."""
     result = [points[0]]
@@ -36,7 +38,7 @@ def _cubic_polyline(points):
             weights = (u ** 3, 3 * u * u * t, 3 * u * t * t, t ** 3)
             result.append(tuple(sum(value * weight for value, weight in zip(axis, weights))
                                 for axis in zip(*segment)))
-    return result
+    return tuple(result)
 
 
 @lru_cache(maxsize=16)
@@ -98,12 +100,12 @@ def render_controller_image(canvas):
         outline = rgb(canvas.itemcget(item, "outline"))
         stroke = round(float(canvas.itemcget(item, "width")) * _SCALE)
         if kind == "polygon":
-            points = list(zip(coords[::2], coords[1::2]))
+            points = tuple(zip(coords[::2], coords[1::2]))
             if canvas.itemcget(item, "smooth") == "raw":
                 points = _cubic_polyline(points)
             draw.polygon(points, fill=fill)
             if outline and stroke:
-                draw.line(points + [points[0]], fill=outline, width=stroke, joint="curve")
+                draw.line(points + (points[0],), fill=outline, width=stroke, joint="curve")
         else:
             # Pillow draws the stroke inside the box. Expand by half a stroke
             # to match Tk's centered border and keep the hit areas aligned.
@@ -251,18 +253,49 @@ class ControllerArtwork:
                      for forward, side in ((4, 0), (-4, 4), (-4, -4))]
             self._button(target, shape, center, icon_points=arrow)
 
+    def _art_cache_key(self):
+        painted = getattr(self, "_painted", {})
+        bindings = (tuple(sorted(self.bindings.items()))
+                    if getattr(self, "BINDING_HINTS", False) else ())
+        return (tuple(sorted(painted.items())), bindings)
+
     def _redraw_art(self):
         # Aqua's polygon drawing quantizes the outline even with its global
         # antialiasing settings enabled. Use the same supersampled image on
         # Mac as on Windows; keep the canvas shapes underneath for hit testing.
-        art = render_controller(self.canvas)
+        if Image is None:
+            return
+        cache = getattr(self, "_art_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._art_cache = cache
+        key = self._art_cache_key()
+        art = cache.get(key)
         if art is not None:
+            cache.move_to_end(key)
+        else:
+            art = render_controller(self.canvas)
+            if art is None:
+                return
+            cache[key] = art
+            if len(cache) > 64:
+                cache.popitem(last=False)
+        self._art = art
+        overlay = getattr(self, "_art_item", None)
+        if overlay is not None and self.canvas.type(overlay) == "image":
+            self.canvas.itemconfig(overlay, image=art)
+        else:
             self.canvas.delete("controller_art")
-            self._art = art
-            self.canvas.create_image(0, 0, anchor="nw", image=art,
-                                     state="disabled", tags="controller_art")
+            self._art_item = self.canvas.create_image(
+                0, 0, anchor="nw", image=art, state="disabled", tags="controller_art"
+            )
 
     def paint_target(self, target, used, *, held=False, picking=False):
+        painted = getattr(self, "_painted", None)
+        if painted is None:
+            painted = {}
+            self._painted = painted
+        painted[target] = (bool(used), bool(held), bool(picking))
         if used:
             fill, color = FACE_COLORS.get(target, ADDED_COLOR), "white"
         else:

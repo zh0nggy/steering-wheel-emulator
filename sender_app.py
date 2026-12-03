@@ -86,7 +86,9 @@ class WindowKeys:
 
     def __init__(self, root):
         self.held = set()
-        self.bindings = {}
+        self._bindings = {}
+        self._held_targets = frozenset()
+        self._state = (False, False, 0)
         self.intercept = None  # callable(keysym) -> True if it ate the key
         self._lock = threading.Lock()
         # Our own bind tag, put FIRST on every widget, so keys reach us before
@@ -101,6 +103,24 @@ class WindowKeys:
         # rather than leave the throttle stuck on. FocusOut also fires when
         # focus just moves between widgets, so check the window really lost it.
         root.bind("<FocusOut>", lambda _e: root.after(20, self._check_focus))
+
+    @property
+    def bindings(self):
+        return self._bindings
+
+    @bindings.setter
+    def bindings(self, value):
+        with self._lock:
+            self._bindings = dict(value)
+            self._recompute_locked()
+
+    def _recompute_locked(self):
+        targets = frozenset(t for t, key in self._bindings.items() if key in self.held)
+        mask = 0
+        for name in targets:
+            mask |= protocol.BUTTON_BIT.get(name, 0)
+        self._held_targets = targets
+        self._state = ("RT" in targets, "LT" in targets, mask)
 
     TAG = "TiltWheelKeys"
 
@@ -134,33 +154,35 @@ class WindowKeys:
         if self.intercept is not None and self.intercept(event.keysym):
             return "break"
         with self._lock:
-            self.held.add(self._name(event))  # a set, so auto-repeat is harmless
+            name = self._name(event)
+            if name not in self.held:
+                self.held.add(name)  # a set, so auto-repeat is harmless
+                self._recompute_locked()
         return "break"  # stop Tab moving focus, Space pressing buttons, etc.
 
     def _release(self, event):
         if self._typing(event):
             return None
         with self._lock:
-            self.held.discard(self._name(event))
+            name = self._name(event)
+            if name in self.held:
+                self.held.discard(name)
+                self._recompute_locked()
         return "break"
 
     def _clear(self):
         with self._lock:
-            self.held.clear()
+            if self.held:
+                self.held.clear()
+                self._recompute_locked()
 
     def held_targets(self):
         """Set of bound targets whose key is held right now."""
-        with self._lock:
-            held = set(self.held)
-        return {t for t, key in self.bindings.items() if key in held}
+        return self._held_targets
 
     def state(self):
         """(right_trigger_held, left_trigger_held, button_bitmask)."""
-        targets = self.held_targets()
-        mask = 0
-        for name in targets:
-            mask |= protocol.BUTTON_BIT.get(name, 0)
-        return "RT" in targets, "LT" in targets, mask
+        return self._state
 
 
 class SenderEngine:
@@ -226,7 +248,7 @@ class SenderEngine:
         accel = imu.accel()
         if accel is None:
             return (None, "nodata")
-        magnitude = math.sqrt(sum(v * v for v in accel))
+        magnitude = math.hypot(*accel)
         if abs(magnitude - 1.0) > GRAVITY_TOLERANCE:
             return (None, "rejected")
         return (math.degrees(math.atan2(accel[FALLBACK_LATERAL],
@@ -250,6 +272,8 @@ class SenderEngine:
         last_target = None
         last_range = None
         st = self.status
+        st["mode"] = ("fused (gyro + accel)" if fused_available else
+                      "gravity only (fused unavailable)")
 
         while not self._stop.is_set():
             loop_start = time.monotonic()
@@ -267,8 +291,6 @@ class SenderEngine:
                 if cfg["invert"]:
                     steer = -steer
             last_range = cfg["range"]
-            st["mode"] = ("fused (gyro + accel)" if fused_available else
-                          "gravity only (fused unavailable)")
             self._filter.min_cutoff = cfg["min_cutoff"]
             self._filter.beta = cfg["beta"]
 
@@ -377,6 +399,10 @@ class SenderApp:
         self.listener = app_common.BeaconListener()
         self.listener.start()
         self.engine = None
+        self._muted = app_common.muted(root)
+        self._last_status = None
+        self._last_ping = None
+        self._last_engine_settings = None
 
         self.host = tk.StringVar()
         self.port = tk.IntVar(value=protocol.DEFAULT_PORT)
@@ -619,20 +645,25 @@ class SenderApp:
                         if "root" in error.lower() or "permission" in error.lower() else "")
                 messagebox.showerror("Tilt Wheel", error + hint)
             else:
-                eng.settings = self.settings()
+                new_settings = self.settings()
+                if new_settings != self._last_engine_settings:
+                    eng.settings = new_settings
+                    self._last_engine_settings = new_settings
                 st = eng.status
                 for key, bar in self.bars.items():
                     bar.set(st[key])
                 if eng.target is None:
-                    self.status.config(text=f"Sensor: {st['mode']}  -  not sending", fg=app_common.muted(self.root))
+                    status = (f"Sensor: {st['mode']}  -  not sending", self._muted)
+                    ping = ("Ping: -- ms", self._muted)
                 else:
-                    self.status.config(fg="#1d7a35", text=(
-                        f"Sending to {eng.target[0]}  -  {st['mode']}"))
-                if eng.target is None:
-                    self.ping_label.config(text="Ping: -- ms", fg=app_common.muted(self.root))
-                else:
-                    text, color = app_common.ping_display(eng.rtt)
-                    self.ping_label.config(text=text, fg=color)
+                    status = (f"Sending to {eng.target[0]}  -  {st['mode']}", "#1d7a35")
+                    ping = app_common.ping_display(eng.rtt)
+                if status != self._last_status:
+                    self.status.config(text=status[0], fg=status[1])
+                    self._last_status = status
+                if ping != self._last_ping:
+                    self.ping_label.config(text=ping[0], fg=ping[1])
+                    self._last_ping = ping
         self._timer = self.root.after(50, self.refresh)
 
     def close(self):

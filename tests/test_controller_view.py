@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import controller_art
+import controller_view
 from controller_view import ControllerView, DEFAULT_BINDINGS, TARGET_NAMES
 from phone_layout import PhoneControllerView
 
@@ -205,6 +206,27 @@ class ControllerViewTests(unittest.TestCase):
         coverage_colors = set(edge.getdata()) - base_colors
         self.assertGreater(len(coverage_colors), 50)
         self.assertEqual((view.W, view._natural_height), image.size)
+
+    @unittest.skipIf(controller_art.Image is None, "Pillow is optional on Windows")
+    def test_repeated_key_hold_cycles_reuse_cached_art_and_font_metrics(self):
+        view = ControllerView(self.root, DEFAULT_BINDINGS)
+        idle_art = view._art
+        with patch.object(controller_art, "render_controller",
+                          wraps=controller_art.render_controller) as render, \
+                patch("controller_view.tkfont.Font",
+                      wraps=controller_view.tkfont.Font) as font_ctor:
+            # First press renders once; font size for already-bound A/LT is cached.
+            view.show_held({"A", "LT"})
+            held_art = view._art
+            self.assertEqual(1, render.call_count)
+            self.assertEqual(0, font_ctor.call_count)
+            # Releasing back to idle and pressing again are both cache hits.
+            view.show_held(set())
+            self.assertIs(idle_art, view._art)
+            view.show_held({"A", "LT"})
+            self.assertIs(held_art, view._art)
+            self.assertEqual(1, render.call_count)
+            self.assertEqual(0, font_ctor.call_count)
 
 
 if __name__ == "__main__":

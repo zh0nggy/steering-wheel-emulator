@@ -112,12 +112,12 @@ def _mean_xyz(batch):
 
 
 def _as_batch(value):
-    """Normalise a read_* return value into a list of Samples."""
+    """Normalise a read_* return value into a sequence of Samples."""
     if value is None:
-        return []
+        return ()
     if isinstance(value, (list, tuple)):
-        return list(value)
-    return [value]  # some versions may hand back a single Sample
+        return value
+    return (value,)  # some versions may hand back a single Sample
 
 
 def _xyz(reader):

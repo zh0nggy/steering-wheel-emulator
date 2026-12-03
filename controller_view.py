@@ -102,6 +102,7 @@ class ControllerView(ControllerArtwork, tk.Frame):
         self.shapes = {}   # target -> canvas item to recolour
         self.labels = {}   # target -> text or icon, kept identical to Windows
         self.key_labels = {}  # replacement text for bound D-pad/Xbox icons
+        self._font_size_cache = {}  # (target, label_text) -> fitted point size
 
         # Same background as the window, so the drawing sits on it rather than
         # in a pale box; then colours to suit a light or dark window.
@@ -203,15 +204,18 @@ class ControllerView(ControllerArtwork, tk.Frame):
             label = self.labels[target]
         if key:
             text = key_label(key)
-            coords = self.canvas.coords(self.shapes[target])
-            width = max(coords[::2]) - min(coords[::2]) - 4
-            height = max(coords[1::2]) - min(coords[1::2]) - 4
-            size = 11 if len(text) == 1 else 8
-            while size > 5:
-                font = tkfont.Font(root=self.canvas, family="Helvetica", size=size, weight="bold")
-                if font.measure(text) <= width and font.metrics("linespace") <= height:
-                    break
-                size -= 1
+            size = self._font_size_cache.get((target, text))
+            if size is None:
+                coords = self.canvas.coords(self.shapes[target])
+                width = max(coords[::2]) - min(coords[::2]) - 4
+                height = max(coords[1::2]) - min(coords[1::2]) - 4
+                size = 11 if len(text) == 1 else 8
+                while size > 5:
+                    font = tkfont.Font(root=self.canvas, family="Helvetica", size=size, weight="bold")
+                    if font.measure(text) <= width and font.metrics("linespace") <= height:
+                        break
+                    size -= 1
+                self._font_size_cache[(target, text)] = size
             self.canvas.itemconfig(label, text=text, font=("Helvetica", size, "bold"),
                                    fill=self.canvas.itemcget(self.labels[target], "fill"))
 

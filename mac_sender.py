@@ -138,7 +138,7 @@ def main():
         accel = imu.accel()
         if accel is None:
             return (None, "nodata")
-        magnitude = math.sqrt(sum(v * v for v in accel))
+        magnitude = math.hypot(*accel)
         if abs(magnitude - 1.0) > GRAVITY_TOLERANCE:
             return (None, "rejected")
         roll = math.degrees(math.atan2(accel[args.lateral], accel[args.vertical]))

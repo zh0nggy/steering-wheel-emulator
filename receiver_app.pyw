@@ -370,6 +370,8 @@ class ReceiverApp:
         self.phone_layout = phone_layout.PhoneLayoutWindow(root)
         self.phone_tuning = android_tuning.TuningSync()
         self.tuning_reply = None
+        self._muted = app_common.muted(root)
+        self._last_ui = {}
         root.title("Tilt Wheel - Receiver (Windows)")
         root.resizable(False, False)
 
@@ -484,9 +486,13 @@ class ReceiverApp:
     def sync_phone_tuning(self):
         if self.engine is None or self._live_device != "android":
             return
+        request = self.engine.phone_tuning_request
+        if request is None:
+            self.tuning_reply = None
+            return
         settings = self.settings()
         current = {key: settings[key] for key in TUNING_DEFAULTS}
-        self.tuning_reply = self.phone_tuning.sync(self.engine.phone_tuning_request, current)
+        self.tuning_reply = self.phone_tuning.sync(request, current)
         if self.tuning_reply is not None and self.tuning_reply.settings != current:
             self.profiles["android"] = self.tuning_reply.settings
             self._apply_profile("android")
@@ -677,9 +683,12 @@ class ReceiverApp:
     def stop_engine(self):
         self.engine.stop()
         self.engine = None
+        self._last_ui.pop("engine_settings", None)
         self.fake_btn.config(text="Test: fake sweep")
         self.start_btn.config(text="Start")
-        self.ping_label.config(text="Ping: -- ms", fg=app_common.muted(self.root))
+        ping = ("Ping: -- ms", self._muted)
+        self.ping_label.config(text=ping[0], fg=ping[1])
+        self._last_ui["ping"] = ping
         for bar in self.bars.values():
             bar.set(0.0)
 
@@ -703,10 +712,16 @@ class ReceiverApp:
         eng = self.engine
         self.sync_phone_tuning()
         rumble_enabled = self.game_rumble.get()
-        self.rumble_boost_scale.config(state="normal" if rumble_enabled else "disabled")
+        boost_state = "normal" if rumble_enabled else "disabled"
+        if self._last_ui.get("boost_state") != boost_state:
+            self.rumble_boost_scale.config(state=boost_state)
+            self._last_ui["boost_state"] = boost_state
         can_test = (rumble_enabled and self._live_device == "android" and eng is not None
                     and eng.status["linked"] and not self.sweeping)
-        self.rumble_test_btn.config(state="normal" if can_test else "disabled")
+        test_state = "normal" if can_test else "disabled"
+        if self._last_ui.get("test_state") != test_state:
+            self.rumble_test_btn.config(state=test_state)
+            self._last_ui["test_state"] = test_state
         proposal = self.phone_layout.sync(
             eng.phone_layout_snapshot if eng is not None and self._live_device == "android" else None
         )
@@ -721,20 +736,30 @@ class ReceiverApp:
                     hint = "\n\nViGEmBus doesn't look installed. Reboot after installing it."
                 messagebox.showerror("Tilt Wheel", error + hint)
             else:
-                eng.settings = self.settings(proposal)
+                new_settings = self.settings(proposal)
+                if new_settings != self._last_ui.get("engine_settings"):
+                    eng.settings = new_settings
+                    self._last_ui["engine_settings"] = new_settings
                 st = eng.status
                 for key, bar in self.bars.items():
                     bar.set(st[key])
                 if st["linked"]:
                     source = "fake sweep" if self.sweeping else st["sender"]
-                    self.status.config(text=f"Receiving from {source}", fg="#1d7a35")
+                    status = (f"Receiving from {source}", "#1d7a35")
                 else:
-                    self.status.config(
-                        text=f"Waiting for the {self._device_label()}... (controls centred)", fg="#b06000")
-                text, color = app_common.ping_display(eng.ping)
-                self.ping_label.config(text=text, fg=color)
+                    status = (f"Waiting for the {self._device_label()}... (controls centred)", "#b06000")
+                if self._last_ui.get("status") != status:
+                    self.status.config(text=status[0], fg=status[1])
+                    self._last_ui["status"] = status
+                ping = app_common.ping_display(eng.ping)
+                if self._last_ui.get("ping") != ping:
+                    self.ping_label.config(text=ping[0], fg=ping[1])
+                    self._last_ui["ping"] = ping
         elif vg is not None:
-            self.status.config(text="Stopped", fg=app_common.muted(self.root))
+            status = ("Stopped", self._muted)
+            if self._last_ui.get("status") != status:
+                self.status.config(text=status[0], fg=status[1])
+                self._last_ui["status"] = status
         self._timer = self.root.after(50, self.refresh)
 
     def close(self):

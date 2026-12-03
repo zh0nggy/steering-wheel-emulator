@@ -6,6 +6,7 @@ every PC it hears. This is a separate port and message from protocol.py, so
 the frozen wire format is untouched.
 """
 
+from collections import deque
 import json
 import math
 import os
@@ -237,30 +238,42 @@ class RollingStats:
 
     def __init__(self, window=1.0):
         self.window = window
-        self._samples = []
+        self._samples = deque()
+        self._lock = threading.Lock()
 
     def add(self, value, now=None):
         now = time.monotonic() if now is None else now
-        self._samples.append((now, value))
-        self._trim(now)
+        with self._lock:
+            self._samples.append((now, value))
+            self._trim(now)
 
     def _trim(self, now):
         cutoff = now - self.window
-        while self._samples and self._samples[0][0] < cutoff:
-            self._samples.pop(0)
+        samples = self._samples
+        while samples and samples[0][0] < cutoff:
+            samples.popleft()
 
     def count(self, now=None):
         """How many samples arrived within the window (a rate, for a 1 s window)."""
-        self._trim(time.monotonic() if now is None else now)
-        return len(self._samples)
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            self._trim(now)
+            return len(self._samples)
 
     def summary(self, now=None):
         """(average, maximum), or None if nothing arrived within the window."""
-        self._trim(time.monotonic() if now is None else now)
-        if not self._samples:
-            return None
-        values = [v for _t, v in self._samples]
-        return sum(values) / len(values), max(values)
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            self._trim(now)
+            if not self._samples:
+                return None
+            total = 0.0
+            worst = float("-inf")
+            for _t, value in self._samples:
+                total += value
+                if value > worst:
+                    worst = value
+            return total / len(self._samples), worst
 
 
 def local_ip():
@@ -384,6 +397,7 @@ class Bar(tk.Canvas):
         )
         self.w, self.h = width, height
         self.centered = centered
+        self._last_coords = None
         self.fill = self.create_rectangle(0, 0, 0, height, fill=color, width=0)
         if centered:
             self.create_line(width / 2, 0, width / 2, height,
@@ -393,9 +407,13 @@ class Bar(tk.Canvas):
         if self.centered:
             mid = self.w / 2
             x = mid + max(-1.0, min(1.0, value)) * mid
-            self.coords(self.fill, min(mid, x), 0, max(mid, x), self.h)
+            coords = (round(min(mid, x), 1), round(max(mid, x), 1))
         else:
-            self.coords(self.fill, 0, 0, max(0.0, min(1.0, value)) * self.w, self.h)
+            coords = (0.0, round(max(0.0, min(1.0, value)) * self.w, 1))
+        if coords == self._last_coords:
+            return
+        self._last_coords = coords
+        self.coords(self.fill, coords[0], 0, coords[1], self.h)
 
 
 class DebugWindow:
