@@ -8,6 +8,8 @@ Android phone or MacBook  --WiFi-->  Windows receiver  -->  virtual Xbox control
 
 For PC games that support Xbox controllers.
 
+Building the physical wheel? See [hardware/](hardware/README.md) for the CAD, STLs, wiring and parts list. It's a prototype and hasn't been test-printed yet.
+
 ## Download
 
 **[Download the latest release](https://github.com/zh0nggy/steering-wheel-emulator/releases/latest)** and expand **Assets** if the downloads are hidden.
