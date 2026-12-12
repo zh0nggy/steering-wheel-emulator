@@ -165,6 +165,22 @@ Some games add controller smoothing or steering assist. Reducing those settings 
 4. On Android, install the new APK over the existing app. Release updates must be signed with the same key. A previously installed Android Studio debug build may need to be uninstalled first.
 5. On Mac, extract the new ZIP into a new folder. Copy `sender_settings.json` from your previous sender folder if you want to keep your settings, then launch the new sender.
 
+## Measuring latency
+
+`tools/latency_test.py` measures the WiFi round trip between the PC and the phone or Mac. It sends the same PING packets the receiver uses, and the sender bounces each one back as a PONG.
+
+1. Close the receiver. The script needs UDP port 5005.
+2. On the PC, run `python tools/latency_test.py`. Add `--seconds 120` for a longer run.
+3. On the phone, enter the IP the script prints and tap **Start sending**.
+
+After 60 seconds it prints the average, median, 95th percentile and worst round trip, plus lost pings. One-way delay is about half the round trip.
+
+Results:
+
+| Date | Sender | Network | Median | 95% under | Worst | Lost |
+|---|---|---|---|---|---|---|
+| _not measured yet_ | | | | | | |
+
 ## Troubleshooting
 
 | Problem | What to check |
