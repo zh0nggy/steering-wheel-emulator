@@ -98,18 +98,11 @@ class SteeringSensor(context: Context) : SensorEventListener {
     fun offset() = steeringOffset
 
     override fun onSensorChanged(event: SensorEvent) {
-        val x = event.values[0].toDouble()
-        val y = event.values[1].toDouble()
-        val z = event.values[2].toDouble()
-        // Screen nearly flat: gravity has no direction in the screen plane, so
-        // the angle would be noise. Hold the last value instead.
-        // Squared comparison of inPlane < 0.25 * total avoids two sqrt() calls.
-        val xy2 = x * x + y * y
-        if (xy2 < 0.0625 * (xy2 + z * z)) return
-
-        // In landscape, "up" is roughly +x. Turning the phone clockwise moves
-        // gravity toward +y, so negate to make right turns positive.
-        val raw = -Math.toDegrees(atan2(x, y))
+        val raw = tiltAngle(
+            event.values[0].toDouble(),
+            event.values[1].toDouble(),
+            event.values[2].toDouble(),
+        ) ?: return  // phone is flat: hold the last value
         val now = event.timestamp / 1e9
         synchronized(stateLock) {
             val prev = unwrapped
@@ -127,4 +120,22 @@ class SteeringSensor(context: Context) : SensorEventListener {
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+}
+
+/**
+ * Wheel angle in degrees from one gravity reading (x, y, z in the phone's
+ * axes), or null if the screen is too close to flat to tell.
+ *
+ * Kept outside the class so unit tests can call it without a real sensor.
+ */
+fun tiltAngle(x: Double, y: Double, z: Double): Double? {
+    // Screen nearly flat: gravity has no direction in the screen plane, so
+    // the angle would be noise.
+    // Squared comparison of inPlane < 0.25 * total avoids two sqrt() calls.
+    val xy2 = x * x + y * y
+    if (xy2 < 0.0625 * (xy2 + z * z)) return null
+
+    // In landscape, "up" is roughly +x. Turning the phone clockwise moves
+    // gravity toward +y, so negate to make right turns positive.
+    return -Math.toDegrees(atan2(x, y))
 }
